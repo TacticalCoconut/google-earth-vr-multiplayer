@@ -77,25 +77,33 @@ inline int16_t DecodeNibble(uint8_t nibble, int& predictor, int& step_index) {
     return static_cast<int16_t>(predictor);
 }
 
-float ComputeRmsLevel(const int16_t* samples, size_t count) {
+float ComputeRms(const int16_t* samples, size_t count) {
     if (count == 0) return 0.0f;
     double sum_sq = 0.0;
     for (size_t i = 0; i < count; ++i) {
         double v = static_cast<double>(samples[i]) / 32768.0;
         sum_sq += v * v;
     }
-    float rms = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(count)));
-    // Map typical voice RMS (0.015 .. 0.25) to [0.0 .. 1.0]
+    return static_cast<float>(std::sqrt(sum_sq / static_cast<double>(count)));
+}
+
+// Map typical voice RMS (0.015 .. 0.25) to a [0.0 .. 1.0] indicator level
+float RmsToLevel(float rms) {
     if (rms < 0.012f) return 0.0f;
     return std::clamp((rms - 0.012f) * 6.0f, 0.0f, 1.0f);
 }
 
+float ComputeRmsLevel(const int16_t* samples, size_t count) {
+    return RmsToLevel(ComputeRms(samples, count));
+}
+
 } // namespace
 
-void GlobalVoiceManager::EncodeAdpcm(const int16_t* pcm, size_t sample_count, uint8_t* out_adpcm) {
+void GlobalVoiceManager::EncodeAdpcm(const int16_t* pcm, size_t sample_count, uint8_t* out_adpcm,
+                                     AdpcmState* state) {
     if (!pcm || !out_adpcm || sample_count == 0) return;
-    int predictor = pcm[0];
-    int step_index = 0;
+    int predictor = state ? state->predictor : pcm[0];
+    int step_index = state ? std::clamp(state->step_index, 0, 88) : 0;
     int16_t pred16 = static_cast<int16_t>(predictor);
     std::memcpy(out_adpcm, &pred16, 2);
     out_adpcm[2] = static_cast<uint8_t>(step_index);
@@ -106,6 +114,10 @@ void GlobalVoiceManager::EncodeAdpcm(const int16_t* pcm, size_t sample_count, ui
         uint8_t n0 = EncodeNibble(pcm[i], predictor, step_index);
         uint8_t n1 = EncodeNibble(pcm[i + 1], predictor, step_index);
         *dst++ = static_cast<uint8_t>(n0 | (n1 << 4));
+    }
+    if (state) {
+        state->predictor = predictor;
+        state->step_index = step_index;
     }
 }
 
@@ -228,70 +240,104 @@ void GlobalVoiceManager::Shutdown() {
 
 void GlobalVoiceManager::AudioWorkerLoop() {
     uint8_t adpcm_packet[kAdpcmPayloadBytes];
-    int silence_hold_frames = 0;
+    uint8_t prev_packet[kAdpcmPayloadBytes];
+    bool prev_packet_valid = false;
+    AdpcmState enc_state;
+    int hang_frames = 0;
+    // The driver fills and plays buffers in the order they were queued. Walk them in that same
+    // order: scanning from index 0 would send mic frames out of order whenever several finished
+    // while this thread was asleep.
+    int next_in = 0;
+    int next_out = 0;
 
     while (running_.load()) {
         WaitForSingleObject(audio_event_, 10);
         if (!running_.load()) break;
 
         // 1. Process captured microphone buffers
-        if (wave_in_) {
-            for (int i = 0; i < kNumWaveBuffers; ++i) {
-                if (in_headers_[i].dwFlags & WHDR_DONE) {
-                    if (!mic_muted_.load()) {
-                        float level = ComputeRmsLevel(in_buffers_[i], kFrameSamples);
-                        float prev = local_voice_level_.load();
-                        local_voice_level_.store(level > prev ? level : (prev * 0.8f));
+        while (wave_in_ && (in_headers_[next_in].dwFlags & WHDR_DONE)) {
+            WAVEHDR& hdr = in_headers_[next_in];
+            const int16_t* frame = in_buffers_[next_in];
+            if (!mic_muted_.load()) {
+                float rms = ComputeRms(frame, kFrameSamples);
+                float level = RmsToLevel(rms);
+                float prev = local_voice_level_.load();
+                local_voice_level_.store(level > prev ? level : (prev * 0.8f));
 
-                        if (level > 0.01f) {
-                            silence_hold_frames = 12; // 240 ms tail after speaking stops
-                        }
-                        if (silence_hold_frames > 0) {
-                            --silence_hold_frames;
-                            if (send_callback_) {
-                                EncodeAdpcm(in_buffers_[i], kFrameSamples, adpcm_packet);
-                                send_callback_(adpcm_packet, kAdpcmPayloadBytes);
-                            }
-                        }
-                    } else {
-                        local_voice_level_.store(0.0f);
-                        silence_hold_frames = 0;
+                // Always run the coder so its state tracks the signal even between sentences.
+                EncodeAdpcm(frame, kFrameSamples, adpcm_packet, &enc_state);
+                if (rms > kVoiceGateRms) {
+                    if (hang_frames == 0 && prev_packet_valid && send_callback_) {
+                        send_callback_(prev_packet, kAdpcmPayloadBytes); // pre-roll: speech onset
                     }
-                    in_headers_[i].dwFlags &= ~WHDR_DONE;
-                    waveInAddBuffer(wave_in_, &in_headers_[i], sizeof(WAVEHDR));
+                    hang_frames = kVoiceHangFrames;
                 }
+                if (hang_frames > 0) {
+                    --hang_frames;
+                    if (send_callback_) send_callback_(adpcm_packet, kAdpcmPayloadBytes);
+                }
+                std::memcpy(prev_packet, adpcm_packet, kAdpcmPayloadBytes);
+                prev_packet_valid = true;
+            } else {
+                local_voice_level_.store(0.0f);
+                hang_frames = 0;
+                prev_packet_valid = false;
+                enc_state = AdpcmState{};
             }
+            hdr.dwFlags &= ~WHDR_DONE;
+            waveInAddBuffer(wave_in_, &hdr, sizeof(WAVEHDR));
+            next_in = (next_in + 1) % kNumWaveBuffers;
         }
 
         // 2. Refill global audio playback buffers
-        if (wave_out_) {
-            for (int i = 0; i < kNumWaveBuffers; ++i) {
-                if (out_headers_[i].dwFlags & WHDR_DONE) {
-                    MixOutputBuffer(out_buffers_[i], kFrameSamples);
-                    out_headers_[i].dwFlags &= ~WHDR_DONE;
-                    waveOutWrite(wave_out_, &out_headers_[i], sizeof(WAVEHDR));
-                }
-            }
+        while (wave_out_ && (out_headers_[next_out].dwFlags & WHDR_DONE)) {
+            MixOutputBuffer(out_buffers_[next_out], kFrameSamples);
+            out_headers_[next_out].dwFlags &= ~WHDR_DONE;
+            waveOutWrite(wave_out_, &out_headers_[next_out], sizeof(WAVEHDR));
+            next_out = (next_out + 1) % kNumWaveBuffers;
         }
     }
 }
 
-void GlobalVoiceManager::OnRemoteAdpcmFrame(uint64_t peer_id, const uint8_t* data, size_t len) {
+void GlobalVoiceManager::OnRemoteAdpcmFrame(uint64_t peer_id, uint32_t seq, const uint8_t* data, size_t len) {
     if (!data || len < kAdpcmPayloadBytes) return;
-    int16_t decoded[kFrameSamples];
+    int16_t decoded[kFrameSamples] = {};
     DecodeAdpcm(data, kAdpcmPayloadBytes, decoded, kFrameSamples);
-    OnRemotePcmSamples(peer_id, decoded, kFrameSamples);
-}
-
-void GlobalVoiceManager::OnRemotePcmSamples(uint64_t peer_id, const int16_t* samples, size_t sample_count) {
-    if (!samples || sample_count == 0) return;
-    float level = ComputeRmsLevel(samples, sample_count);
+    float level = ComputeRmsLevel(decoded, kFrameSamples);
+    uint64_t now = GetTickCount64();
 
     std::lock_guard<std::mutex> lock(peers_mutex_);
     auto& stream = peer_streams_[peer_id];
-    stream.current_level = std::max(level, stream.current_level * 0.85f);
-    stream.last_packet_tick = GetTickCount64();
 
+    if (stream.has_seq) {
+        int32_t diff = static_cast<int32_t>(seq - stream.last_seq);
+        // Duplicate or arrived after a newer frame: playing it would scramble the audio.
+        // A large backwards jump means the peer restarted its counter, so accept that.
+        if (diff <= 0 && diff > -1000) return;
+        // A few frames lost mid-sentence: fill the hole with the last frame, fading out,
+        // instead of letting the playback run dry and rebuffer.
+        uint32_t lost = (diff > 1) ? static_cast<uint32_t>(diff - 1) : 0;
+        if (lost > 0 && lost <= kMaxConcealFrames && now - stream.last_packet_tick < 200) {
+            int16_t filler[kFrameSamples];
+            float gain = 0.5f;
+            for (uint32_t k = 0; k < lost; ++k, gain *= 0.5f) {
+                for (size_t i = 0; i < kFrameSamples; ++i) {
+                    filler[i] = static_cast<int16_t>(stream.last_frame[i] * gain);
+                }
+                PushSamplesLocked(stream, filler, kFrameSamples);
+            }
+        }
+    }
+    stream.has_seq = true;
+    stream.last_seq = seq;
+    std::memcpy(stream.last_frame, decoded, sizeof(decoded));
+
+    stream.current_level = std::max(level, stream.current_level * 0.85f);
+    stream.last_packet_tick = now;
+    PushSamplesLocked(stream, decoded, kFrameSamples);
+}
+
+void GlobalVoiceManager::PushSamplesLocked(PeerAudioStream& stream, const int16_t* samples, size_t sample_count) {
     const size_t cap = stream.ring_buffer.size();
     for (size_t i = 0; i < sample_count; ++i) {
         stream.ring_buffer[stream.write_pos] = samples[i];
@@ -302,8 +348,14 @@ void GlobalVoiceManager::OnRemotePcmSamples(uint64_t peer_id, const int16_t* sam
             stream.read_pos = (stream.read_pos + 1) % cap;
         }
     }
-    // Wait for 2 frames (40ms) of jitter buffer before starting playback
-    if (stream.priming && stream.available >= kFrameSamples * 2) {
+    // A burst after a stall (or a sender whose clock runs slightly fast) piles up delay:
+    // skip the oldest audio so the conversation stays near real time.
+    if (stream.available > kJitterMaxFrames * kFrameSamples) {
+        size_t drop = stream.available - kJitterTargetFrames * kFrameSamples;
+        stream.read_pos = (stream.read_pos + drop) % cap;
+        stream.available -= drop;
+    }
+    if (stream.priming && stream.available >= kJitterTargetFrames * kFrameSamples) {
         stream.priming = false;
     }
 }
@@ -403,10 +455,14 @@ void GlobalVoiceManager::MixOutputBuffer(int16_t* out_stereo_pcm, size_t frame_s
             stream.smooth_gain_r = stream.target_gain_r;
             continue;
         }
-        if (stream.available < frame_samples) {
+        if (stream.available == 0) {
             stream.priming = true;
             continue;
         }
+        // Ran short (end of a sentence, or the network fell behind): play what is left with a
+        // fade-out instead of a hard cut, then rebuffer.
+        const size_t n = std::min(stream.available, frame_samples);
+        const bool underrun = n < frame_samples;
         const size_t cap = stream.ring_buffer.size();
         const float inv_n = (frame_samples > 0) ? (1.0f / static_cast<float>(frame_samples)) : 1.0f;
         const float step_l = (stream.target_gain_l - stream.smooth_gain_l) * inv_n;
@@ -415,8 +471,9 @@ void GlobalVoiceManager::MixOutputBuffer(int16_t* out_stereo_pcm, size_t frame_s
         float gl = stream.smooth_gain_l;
         float gr = stream.smooth_gain_r;
 
-        for (size_t i = 0; i < frame_samples; ++i) {
-            float mono_sample = static_cast<float>(stream.ring_buffer[stream.read_pos]) * master_vol;
+        for (size_t i = 0; i < n; ++i) {
+            float fade = underrun ? static_cast<float>(n - i) / static_cast<float>(n) : 1.0f;
+            float mono_sample = static_cast<float>(stream.ring_buffer[stream.read_pos]) * master_vol * fade;
             stream.read_pos = (stream.read_pos + 1) % cap;
 
             gl += step_l;
@@ -429,7 +486,8 @@ void GlobalVoiceManager::MixOutputBuffer(int16_t* out_stereo_pcm, size_t frame_s
         }
         stream.smooth_gain_l = stream.target_gain_l;
         stream.smooth_gain_r = stream.target_gain_r;
-        stream.available -= frame_samples;
+        stream.available -= n;
+        if (underrun) stream.priming = true;
     }
 }
 

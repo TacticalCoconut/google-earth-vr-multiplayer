@@ -290,7 +290,10 @@ private:
     void PollUdpPackets();
     void BroadcastPoseAndPeerList(const PosePacket& pose_pkt);
     void BroadcastVoicePacket(const uint8_t* adpcm_data, size_t len);
-    void SendDirectPacket(uint64_t target_peer_id, const void* data, size_t len, bool reliable, int channel = 0);
+    // allow_delay (unreliable only): Steam may hold the packet briefly instead of dropping it
+    // when the relay connection is busy or still being set up. Use it for voice.
+    void SendDirectPacket(uint64_t target_peer_id, const void* data, size_t len, bool reliable, int channel = 0,
+                          bool allow_delay = false);
 
     void HandleAuthenticatedPacket(
         uint64_t authenticated_sender_id,

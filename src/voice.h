@@ -18,6 +18,24 @@ constexpr uint32_t kAdpcmPayloadBytes = 4 + (kFrameSamples / 2); // 164 bytes
 constexpr double   kProximityFullDistMeters = 8.0;  // 0..8m in VR Start Space: 100% directional proximity chat
 constexpr double   kGlobalFullDistMeters    = 25.0; // 8..25m: smooth transition to 100% globally-audible chat
 
+// Receive jitter buffer, in 20 ms frames. Steam relay traffic and game-frame hitches deliver
+// voice in bursts, so playback waits for a cushion before starting and drops backlog past the cap.
+constexpr uint32_t kJitterTargetFrames = 5;  // 100 ms cushion before (re)starting playback
+constexpr uint32_t kJitterMaxFrames    = 15; // > 300 ms queued: skip back down to the target
+constexpr uint32_t kMaxConcealFrames   = 2;  // lost frames bridged by fading out the last frame
+
+// Microphone gate: send while speech is above this RMS (about -46 dBFS), keep sending for the
+// hang time after it falls below, and send the frame before the onset so first syllables survive.
+constexpr float    kVoiceGateRms       = 0.005f;
+constexpr int      kVoiceHangFrames    = 25; // 500 ms
+
+// IMA-ADPCM coder state carried from one frame to the next. Each packet's header stores the
+// state it starts from, so a lost packet never corrupts the ones after it.
+struct AdpcmState {
+    int predictor = 0;
+    int step_index = 0;
+};
+
 class GlobalVoiceManager {
 public:
     using SendVoiceCallback = std::function<void(const uint8_t* data, size_t len)>;
@@ -28,11 +46,9 @@ public:
     bool Initialize(SendVoiceCallback on_encoded_frame);
     void Shutdown();
 
-    // Push incoming IMA-ADPCM compressed voice frame from a remote peer
-    void OnRemoteAdpcmFrame(uint64_t peer_id, const uint8_t* data, size_t len);
-
-    // Push incoming raw 16-bit 16kHz PCM samples (e.g., from Steam DecompressVoice)
-    void OnRemotePcmSamples(uint64_t peer_id, const int16_t* samples, size_t sample_count);
+    // Push incoming IMA-ADPCM compressed voice frame from a remote peer. seq is the sender's
+    // voice packet counter: duplicates and late packets are dropped, small gaps are concealed.
+    void OnRemoteAdpcmFrame(uint64_t peer_id, uint32_t seq, const uint8_t* data, size_t len);
 
     // Mute / unmute local microphone
     void SetMicMuted(bool muted) { mic_muted_.store(muted); }
@@ -70,8 +86,11 @@ public:
         float& out_global_blend
     );
 
-    // Encode/Decode IMA-ADPCM helpers
-    static void EncodeAdpcm(const int16_t* pcm, size_t sample_count, uint8_t* out_adpcm);
+    // Encode/Decode IMA-ADPCM helpers. Pass the stream's state to EncodeAdpcm so the coder keeps
+    // its step size across frames; without it every frame restarts from the smallest step and
+    // the start of each 20 ms frame is smeared.
+    static void EncodeAdpcm(const int16_t* pcm, size_t sample_count, uint8_t* out_adpcm,
+                            AdpcmState* state = nullptr);
     static void DecodeAdpcm(const uint8_t* adpcm, size_t adpcm_bytes, int16_t* out_pcm, size_t max_samples);
 
 private:
@@ -90,10 +109,14 @@ private:
         float global_blend = 1.0f;
         uint64_t last_packet_tick = 0;
         bool priming = true;
+        bool has_seq = false;
+        uint32_t last_seq = 0;
+        int16_t last_frame[kFrameSamples] = {};
 
         PeerAudioStream() : ring_buffer(kSampleRate * 2, 0) {} // 2-second ring buffer
     };
 
+    static void PushSamplesLocked(PeerAudioStream& stream, const int16_t* samples, size_t sample_count);
     void AudioWorkerLoop();
     void MixOutputBuffer(int16_t* out_stereo_pcm, size_t frame_samples);
 

@@ -79,6 +79,37 @@ int main() {
                     EarthVoice::kAdpcmPayloadBytes, snr_db);
         assert(snr_db > 18.0);
 
+        // 3a'. Streaming codec: state carried across frames, so the second frame is clean from its
+        // very first sample (a per-frame reset smears the start of every 20 ms frame).
+        {
+            const size_t kTwo = EarthVoice::kFrameSamples * 2;
+            int16_t stream_in[EarthVoice::kFrameSamples * 2];
+            for (size_t i = 0; i < kTwo; ++i) {
+                double t = static_cast<double>(i) / EarthVoice::kSampleRate;
+                stream_in[i] = static_cast<int16_t>((std::sin(2.0 * 3.14159265 * 220.0 * t) * 0.6 +
+                                                     std::sin(2.0 * 3.14159265 * 1250.0 * t) * 0.4) * 14000.0);
+            }
+            EarthVoice::AdpcmState enc;
+            uint8_t f0[EarthVoice::kAdpcmPayloadBytes] = {}, f1[EarthVoice::kAdpcmPayloadBytes] = {};
+            EarthVoice::GlobalVoiceManager::EncodeAdpcm(stream_in, EarthVoice::kFrameSamples, f0, &enc);
+            EarthVoice::GlobalVoiceManager::EncodeAdpcm(stream_in + EarthVoice::kFrameSamples, EarthVoice::kFrameSamples, f1, &enc);
+
+            // Decode only the second packet, as a receiver that lost the first one would.
+            int16_t out1[EarthVoice::kFrameSamples] = {};
+            EarthVoice::GlobalVoiceManager::DecodeAdpcm(f1, EarthVoice::kAdpcmPayloadBytes, out1, EarthVoice::kFrameSamples);
+            double sp = 0.0, np = 0.0;
+            for (size_t i = 0; i < EarthVoice::kFrameSamples; ++i) {
+                double s = stream_in[EarthVoice::kFrameSamples + i];
+                double n = s - out1[i];
+                sp += s * s;
+                np += n * n;
+            }
+            double stream_snr = 10.0 * std::log10(sp / (np + 1.0));
+            std::printf("[Test 3a'] Streaming IMA-ADPCM (state carried, 2nd frame decoded alone, all samples): SNR = %.2f dB\n",
+                        stream_snr);
+            assert(stream_snr > 20.0);
+        }
+
         // 3b. Test Hybrid Proximity (Directional Stereo) -> Far-Field (Globally-Audible) Voice Mixing
         EarthMath::Vec3d listener_pos{0.0, 1.7, 0.0};
         EarthMath::Quatd listener_rot{0.0, 0.0, 0.0, 1.0}; // Looking along -Z, Right is +X

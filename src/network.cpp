@@ -836,12 +836,14 @@ bool NetworkManager::JoinPublicSession(uint64_t lobby_id, const std::string& pas
     return false;
 }
 
-void NetworkManager::SendDirectPacket(uint64_t target_peer_id, const void* data, size_t len, bool reliable, int channel) {
+void NetworkManager::SendDirectPacket(uint64_t target_peer_id, const void* data, size_t len, bool reliable, int channel,
+                                      bool allow_delay) {
     if (target_peer_id == 0 || target_peer_id == local_peer_id_) return;
 
     if (steam_initialized_.load() && steam_networking_ && g_steam.SendP2PPacket) {
-        // 2 = k_EP2PSendReliable, 1 = k_EP2PSendUnreliableNoDelay
-        int send_type = reliable ? 2 : 1;
+        // 2 = k_EP2PSendReliable, 0 = k_EP2PSendUnreliable, 1 = k_EP2PSendUnreliableNoDelay
+        // (NoDelay throws the packet away whenever it can't go out immediately).
+        int send_type = reliable ? 2 : (allow_delay ? 0 : 1);
         g_steam.SendP2PPacket(steam_networking_, target_peer_id, data, static_cast<uint32_t>(len), send_type, channel);
     }
 
@@ -938,7 +940,7 @@ void NetworkManager::BroadcastVoicePacket(const uint8_t* adpcm_data, size_t len)
         targets.assign(authorized_peers_.begin(), authorized_peers_.end());
     }
     for (uint64_t peer_id : targets) {
-        SendDirectPacket(peer_id, &pkt, total_bytes, false, 1);
+        SendDirectPacket(peer_id, &pkt, total_bytes, false, 1, /*allow_delay=*/true);
     }
 }
 
@@ -1414,7 +1416,7 @@ void NetworkManager::HandleAuthenticatedPacket(
         if (pkt->codec == 0 && voice_mgr_ &&
             pkt->payload_len == EarthVoice::kAdpcmPayloadBytes &&
             len >= sizeof(PacketHeader) + 3 + pkt->payload_len) {
-            voice_mgr_->OnRemoteAdpcmFrame(authenticated_sender_id, pkt->payload, pkt->payload_len);
+            voice_mgr_->OnRemoteAdpcmFrame(authenticated_sender_id, pkt->hdr.seq, pkt->payload, pkt->payload_len);
         }
     } else if (hdr->type == kPacketPing && len >= sizeof(PingPacket)) {
         const auto* pkt = reinterpret_cast<const PingPacket*>(data);
