@@ -264,9 +264,29 @@ inline bool IsOccludedByEarthSphere(const Vec3d& eye_kh, const Vec3d& target_kh)
     return closest.LengthSq() < (kOcclusionRadius * kOcclusionRadius);
 }
 
-// Intersects a Start-Space ray (from a 6DoF VR controller or HMD gaze) with the Earth sphere in Keyhole Space.
-// If the ray aims above the horizon, projects a point ahead of the ray onto the nearest Earth surface point.
-inline bool IntersectRayWithEarthSphere(
+// Intersects a Keyhole-Space ray with the Earth sphere. Returns false when the ray misses (aims at the sky).
+inline bool RaycastEarthSphereKh(const Vec3d& origin_kh, const Vec3d& dir_kh_unnormalized, Vec3d& out_hit_kh) {
+    Vec3d dir_kh = dir_kh_unnormalized.Normalized();
+    double b = origin_kh.Dot(dir_kh);
+    double c = origin_kh.LengthSq() - (kEarthRadiusMeters * kEarthRadiusMeters);
+    double disc = b * b - c;
+    if (disc < 0.0) return false;
+    double sqrt_disc = std::sqrt(disc);
+    double t1 = -b - sqrt_disc;
+    double t2 = -b + sqrt_disc;
+    if (t1 > 0.0) {
+        out_hit_kh = origin_kh + dir_kh * t1;
+        return true;
+    }
+    if (t2 > 0.0) {
+        out_hit_kh = origin_kh + dir_kh * t2;
+        return true;
+    }
+    return false;
+}
+
+// Start-Space ray (controller or HMD gaze) against the Earth sphere; false when it aims at the sky.
+inline bool RaycastEarthFromStart(
     const Sim3d& start_from_keyhole,
     const Vec3d& ray_origin_start,
     const Vec3d& ray_dir_start,
@@ -276,25 +296,20 @@ inline bool IntersectRayWithEarthSphere(
     Vec3d dir_start_norm = ray_dir_start.Normalized();
     Vec3d origin_kh = start_from_keyhole.TransformPointFromStartToKeyhole(ray_origin_start);
     Vec3d ahead_kh  = start_from_keyhole.TransformPointFromStartToKeyhole(ray_origin_start + dir_start_norm);
-    Vec3d dir_kh    = (ahead_kh - origin_kh).Normalized();
+    return RaycastEarthSphereKh(origin_kh, ahead_kh - origin_kh, out_hit_kh);
+}
 
-    double b = origin_kh.Dot(dir_kh);
-    double c = origin_kh.LengthSq() - (kEarthRadiusMeters * kEarthRadiusMeters);
-    double disc = b * b - c;
+// Intersects a Start-Space ray (from a 6DoF VR controller or HMD gaze) with the Earth sphere in Keyhole Space.
+// If the ray aims above the horizon, projects a point ahead of the ray onto the nearest Earth surface point.
+inline bool IntersectRayWithEarthSphere(
+    const Sim3d& start_from_keyhole,
+    const Vec3d& ray_origin_start,
+    const Vec3d& ray_dir_start,
+    Vec3d& out_hit_kh) {
 
-    if (disc >= 0.0) {
-        double sqrt_disc = std::sqrt(disc);
-        double t1 = -b - sqrt_disc;
-        double t2 = -b + sqrt_disc;
-        if (t1 > 0.0) {
-            out_hit_kh = origin_kh + dir_kh * t1;
-            return true;
-        }
-        if (t2 > 0.0) {
-            out_hit_kh = origin_kh + dir_kh * t2;
-            return true;
-        }
-    }
+    if (!start_from_keyhole.IsValid()) return false;
+    if (RaycastEarthFromStart(start_from_keyhole, ray_origin_start, ray_dir_start, out_hit_kh)) return true;
+    Vec3d dir_start_norm = ray_dir_start.Normalized();
 
     // Fallback when aiming above the horizon: project a point 2.0m ahead in Start Space onto the Earth sphere
     Vec3d fallback_kh = start_from_keyhole.TransformPointFromStartToKeyhole(ray_origin_start + dir_start_norm * 2.0);

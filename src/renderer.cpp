@@ -359,6 +359,7 @@ enum ButtonId : int {
     BTN_TOGGLE_MIC         = 23,
     BTN_PING_LOCATION      = 24,
     BTN_TELEPORT_PING      = 25,
+    BTN_TOGGLE_POINTERS    = 26,
 
     BTN_PW_BACKSPACE       = 30,
     BTN_PW_CLEAR           = 31,
@@ -396,6 +397,88 @@ void StereoAvatarRenderer::LoadConfig(const std::string& ini_path) {
     show_3d_avatars_.store(v_3d != 0);
     show_xray_through_earth_.store(v_xray != 0);
     show_floating_markers_.store(v_markers != 0);
+    int v_pointers = GetPrivateProfileIntA("Visuals", "ShowPointerLines", 1, ini_path.c_str());
+    show_pointer_lines_.store(v_pointers != 0);
+}
+
+void StereoAvatarRenderer::SetLocalAim(int ctrl, bool aiming, const EarthMath::Vec3d& origin_start,
+                                       const EarthMath::Vec3d& dir_start) {
+    if (ctrl < 0 || ctrl > 1) return;
+    local_aiming_[ctrl] = aiming;
+    local_aim_origin_[ctrl] = origin_start;
+    local_aim_dir_[ctrl] = dir_start;
+}
+
+void StereoAvatarRenderer::AppendPointerLine(
+    std::vector<Vertex2D>& verts,
+    const EarthMath::Sim3d& start_from_keyhole,
+    const EarthMath::Vec3d& eye_pos_start,
+    const EarthMath::Vec3f& cam_right,
+    const EarthMath::Vec3f& cam_up,
+    const EarthMath::Vec3d& origin_start,
+    const EarthMath::Vec3d& dir_start,
+    double stub_length,
+    bool bright,
+    const float rgb[3]) {
+
+    constexpr float kSolidU0 = 1.0f / 512.0f;
+    constexpr float kSolidV0 = 13.0f / 16.0f;
+    constexpr float kSolidU1 = 6.0f / 512.0f;
+    constexpr float kSolidV1 = 15.0f / 16.0f;
+
+    EarthMath::Vec3d dir = dir_start.Normalized();
+    EarthMath::Vec3d hit_kh;
+    bool hit = EarthMath::RaycastEarthFromStart(start_from_keyhole, origin_start, dir, hit_kh);
+    EarthMath::Vec3d end_start = hit ? start_from_keyhole.TransformPointFromKeyholeToStart(hit_kh)
+                                     : origin_start + dir * stub_length;
+
+    // Pull far points in along their eye ray. They land on the same pixel, and the line between
+    // two such points draws exactly where the full-length line would, but stays inside the far plane.
+    auto to_eye = [&](const EarthMath::Vec3d& p) {
+        EarthMath::Vec3d rel = p - eye_pos_start;
+        double d = rel.Length();
+        constexpr double kMaxDist = 1000.0;
+        if (d > kMaxDist) rel = rel * (kMaxDist / d);
+        return rel;
+    };
+    EarthMath::Vec3d a = to_eye(origin_start);
+    EarthMath::Vec3d b = to_eye(end_start);
+    double la = a.Length(), lb = b.Length();
+    if (la < 1e-4 || lb < 1e-4) return;
+
+    // Constant on-screen thickness: width grows with distance from the eye.
+    EarthMath::Vec3d side = (b - a).Cross(a + b);
+    if (side.LengthSq() < 1e-18) return;
+    side = side.Normalized();
+    const double half_angle = bright ? 0.0018 : 0.0009;
+    EarthMath::Vec3f a0 = (a - side * (half_angle * la)).ToFloat();
+    EarthMath::Vec3f a1 = (a + side * (half_angle * la)).ToFloat();
+    EarthMath::Vec3f b0 = (b - side * (half_angle * lb)).ToFloat();
+    EarthMath::Vec3f b1 = (b + side * (half_angle * lb)).ToFloat();
+
+    // Lighter tint of the player's color; faint and fading out along the line unless aiming.
+    float r = std::min(1.0f, rgb[0] * 0.6f + 0.4f);
+    float g = std::min(1.0f, rgb[1] * 0.6f + 0.4f);
+    float bl = std::min(1.0f, rgb[2] * 0.6f + 0.4f);
+    float alpha_a = bright ? 0.95f : 0.50f;
+    float alpha_b = bright ? 0.90f : (hit ? 0.18f : 0.0f);
+
+    verts.push_back({a0.x, a0.y, a0.z, kSolidU0, kSolidV1, r, g, bl, alpha_a});
+    verts.push_back({b0.x, b0.y, b0.z, kSolidU1, kSolidV1, r, g, bl, alpha_b});
+    verts.push_back({b1.x, b1.y, b1.z, kSolidU1, kSolidV0, r, g, bl, alpha_b});
+    verts.push_back({a0.x, a0.y, a0.z, kSolidU0, kSolidV1, r, g, bl, alpha_a});
+    verts.push_back({b1.x, b1.y, b1.z, kSolidU1, kSolidV0, r, g, bl, alpha_b});
+    verts.push_back({a1.x, a1.y, a1.z, kSolidU0, kSolidV0, r, g, bl, alpha_a});
+
+    // Target dot where an aimed line meets the Earth.
+    if (hit && bright) {
+        EarthMath::Vec3f c = b.ToFloat();
+        float s = static_cast<float>(lb);
+        AppendBillboardQuad(verts, c, cam_right, cam_up, 0.010f * s, 0.010f * s,
+                            kSolidU0, kSolidV0, kSolidU1, kSolidV1, r, g, bl, 0.95f);
+        AppendBillboardQuad(verts, c, cam_right, cam_up, 0.004f * s, 0.004f * s,
+                            kSolidU0, kSolidV0, kSolidU1, kSolidV1, 1.0f, 1.0f, 1.0f, 1.0f);
+    }
 }
 
 bool StereoAvatarRenderer::EnsureInitialized() {
@@ -1197,27 +1280,34 @@ void StereoAvatarRenderer::BuildMenuButtons(
     bool v_xr = show_xray_through_earth_.load();
     bool v_mk = show_floating_markers_.load();
     bool v_mc = !voice.IsMicMuted();
+    bool v_pl = show_pointer_lines_.load();
 
     active_buttons_.push_back({
-        BTN_TOGGLE_3D_AVATARS, -0.282f, -0.238f, 0.088f, 0.021f,
+        BTN_TOGGLE_3D_AVATARS, -0.320f, -0.238f, 0.072f, 0.021f,
         v_3d ? "F5 AVATARS:ON" : "F5 AVATARS:OFF",
         v_3d ? 0.14f : 0.22f, v_3d ? 0.42f : 0.22f, v_3d ? 0.30f : 0.26f, 0.94f,
         1.0f, 1.0f, 1.0f, 0, false
     });
     active_buttons_.push_back({
-        BTN_TOGGLE_XRAY, -0.094f, -0.238f, 0.088f, 0.021f,
+        BTN_TOGGLE_XRAY, -0.160f, -0.238f, 0.072f, 0.021f,
         v_xr ? "F6 X-RAY:ON" : "F6 X-RAY:OFF",
         v_xr ? 0.14f : 0.22f, v_xr ? 0.42f : 0.22f, v_xr ? 0.30f : 0.26f, 0.94f,
         1.0f, 1.0f, 1.0f, 0, false
     });
     active_buttons_.push_back({
-        BTN_TOGGLE_MARKERS, 0.094f, -0.238f, 0.088f, 0.021f,
+        BTN_TOGGLE_MARKERS, 0.0f, -0.238f, 0.072f, 0.021f,
         v_mk ? "F7 NAMETAG:ON" : "F7 NAMETAG:OFF",
         v_mk ? 0.14f : 0.22f, v_mk ? 0.42f : 0.22f, v_mk ? 0.30f : 0.26f, 0.94f,
         1.0f, 1.0f, 1.0f, 0, false
     });
     active_buttons_.push_back({
-        BTN_TOGGLE_MIC, 0.282f, -0.238f, 0.088f, 0.021f,
+        BTN_TOGGLE_POINTERS, 0.160f, -0.238f, 0.072f, 0.021f,
+        v_pl ? "F10 LINES:ON" : "F10 LINES:OFF",
+        v_pl ? 0.14f : 0.22f, v_pl ? 0.42f : 0.22f, v_pl ? 0.30f : 0.26f, 0.94f,
+        1.0f, 1.0f, 1.0f, 0, false
+    });
+    active_buttons_.push_back({
+        BTN_TOGGLE_MIC, 0.320f, -0.238f, 0.072f, 0.021f,
         v_mc ? "F9 MIC:LIVE" : "F9 MIC:MUTED",
         v_mc ? 0.14f : 0.48f, v_mc ? 0.42f : 0.16f, v_mc ? 0.30f : 0.18f, 0.94f,
         1.0f, 1.0f, 1.0f, 0, false
@@ -1277,6 +1367,9 @@ void StereoAvatarRenderer::ExecuteButtonAction(
             break;
         case BTN_TOGGLE_MIC:
             voice.ToggleMicMuted();
+            break;
+        case BTN_TOGGLE_POINTERS:
+            ToggleShowPointerLines();
             break;
         case BTN_PING_LOCATION: {
             EarthMath::Vec3d ray_origin = input.hmd_pos;
@@ -1634,11 +1727,11 @@ void StereoAvatarRenderer::RenderMultiplayerMenuForEye(
             AppendBillboardQuad(ui_verts, to_eye(0.0f, -0.180f, 0.002f), panel_right_, panel_up_,
                                 0.370f, 0.024f, kSolidU0, kSolidV0, kSolidU1, kSolidV1,
                                 0.08f, 0.12f, 0.19f, 0.94f);
-            AppendBillboardText(ui_verts, "F-KEYS: [F2] PING  [F3] TELEPORT  [F4/TAB] MENU  [F5] AVATARS",
+            AppendBillboardText(ui_verts, "HOLD A/X + POINT, RELEASE = PING  [F2] PING  [F3] TELEPORT  [F4] MENU",
                                 to_eye(0.0f, -0.170f, 0.0035f),
                                 panel_right_, panel_up_, 0.0108f,
                                 0.78f, 0.92f, 1.0f, 0.96f);
-            AppendBillboardText(ui_verts, "[F6] X-RAY   [F7] NAMETAGS & SCALE   [F8] TEST BOT   [F9] MIC",
+            AppendBillboardText(ui_verts, "[F5] AVATARS [F6] X-RAY [F7] NAMETAGS [F8] BOT [F9] MIC [F10] LINES",
                                 to_eye(0.0f, -0.190f, 0.0035f),
                                 panel_right_, panel_up_, 0.0108f,
                                 0.78f, 0.92f, 1.0f, 0.96f);
@@ -2047,6 +2140,33 @@ void StereoAvatarRenderer::RenderEyePass(
         }
     }
 
+    // 2c. Pointer lines: friends' controllers (faint, bright while they aim a ping) and your own
+    //     line while you hold the ping button.
+    if (show_pointer_lines_.load()) {
+        for (const auto& player : remote_players) {
+            const auto& snap = player.interp_snap;
+            if (EarthMath::IsOccludedByEarthSphere(eye_pos_kh, snap.hmd_pos_kh) && !draw_xray) continue;
+            double rel_scale = start_from_keyhole.scale * snap.viewer_scale;
+            for (int c = 0; c < 2; ++c) {
+                if (!snap.ctrl_active[c]) continue;
+                EarthMath::Vec3d origin = start_from_keyhole.TransformPointFromKeyholeToStart(snap.ctrl_pos_kh[c]);
+                EarthMath::Quatd rot = start_from_keyhole.TransformRotFromKeyholeToStart(snap.ctrl_rot_kh[c]);
+                AppendPointerLine(marker_vertices, start_from_keyhole, eye_pos_start, cam_right, cam_up,
+                                  origin, rot.Rotate({0.0, 0.0, -1.0}), 2.0 * rel_scale,
+                                  snap.ctrl_aiming[c], player.color_rgb);
+            }
+        }
+    }
+    if (IsLocalAiming()) {
+        float own_rgb[3];
+        network.GetLocalColor(own_rgb);
+        for (int c = 0; c < 2; ++c) {
+            if (!local_aiming_[c]) continue;
+            AppendPointerLine(marker_vertices, start_from_keyhole, eye_pos_start, cam_right, cam_up,
+                              local_aim_origin_[c], local_aim_dir_[c], 2.0, true, own_rgb);
+        }
+    }
+
     // 3. Append the In-Game 3D VR Multiplayer Options Tab & Interactive Laser UI
     if (menu_visible_) {
         RenderMultiplayerMenuForEye(marker_vertices, eye_pos_start, network, voice, remote_players);
@@ -2080,7 +2200,7 @@ void StereoAvatarRenderer::RenderFrame(
     EarthVoice::GlobalVoiceManager& voice) {
 
     auto active_pings = network.GetActivePings();
-    if (remote_players.empty() && active_pings.empty() && !menu_visible_) return;
+    if (remote_players.empty() && active_pings.empty() && !menu_visible_ && !IsLocalAiming()) return;
     if (!start_from_keyhole.IsValid()) return;
     if (!EnsureInitialized()) return;
 

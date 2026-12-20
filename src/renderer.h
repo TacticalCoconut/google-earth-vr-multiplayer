@@ -94,6 +94,15 @@ public:
     void SetShowFloatingMarkers(bool v) { show_floating_markers_.store(v); }
     void ToggleShowFloatingMarkers() { show_floating_markers_.store(!show_floating_markers_.load()); }
 
+    // Friends' controller pointer lines (faint all the time, bright while they aim a ping)
+    bool GetShowPointerLines() const { return show_pointer_lines_.load(); }
+    void SetShowPointerLines(bool v) { show_pointer_lines_.store(v); }
+    void ToggleShowPointerLines() { show_pointer_lines_.store(!show_pointer_lines_.load()); }
+
+    // Local controller aiming a ping this frame: draws your own aim line and target dot.
+    void SetLocalAim(int ctrl, bool aiming, const EarthMath::Vec3d& origin_start, const EarthMath::Vec3d& dir_start);
+    bool IsLocalAiming() const { return local_aiming_[0] || local_aiming_[1]; }
+
     void LoadConfig(const std::string& ini_path);
 
 private:
@@ -183,6 +192,21 @@ private:
         float r, float g, float b, float a
     );
 
+    // Pointer line from a controller (Start Space) along its aim. Ends on the Earth with a dot
+    // when the ray hits it, otherwise after stub_length. Points are relative to the eye.
+    void AppendPointerLine(
+        std::vector<Vertex2D>& verts,
+        const EarthMath::Sim3d& start_from_keyhole,
+        const EarthMath::Vec3d& eye_pos_start,
+        const EarthMath::Vec3f& cam_right,
+        const EarthMath::Vec3f& cam_up,
+        const EarthMath::Vec3d& origin_start,
+        const EarthMath::Vec3d& dir_start,
+        double stub_length,
+        bool bright,
+        const float rgb[3]
+    );
+
     bool gl_ready_ = false;
     GLuint avatar_prog_ = 0;
     GLint u_avatar_mvp_ = -1;
@@ -210,6 +234,11 @@ private:
     std::atomic<bool> show_3d_avatars_{true};
     std::atomic<bool> show_xray_through_earth_{true};
     std::atomic<bool> show_floating_markers_{true};
+    std::atomic<bool> show_pointer_lines_{true};
+
+    bool local_aiming_[2] = {false, false};
+    EarthMath::Vec3d local_aim_origin_[2] = {};
+    EarthMath::Vec3d local_aim_dir_[2] = {};
 
     // 3D VR Multiplayer Menu Tab state
     bool menu_visible_ = false;

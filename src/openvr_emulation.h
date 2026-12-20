@@ -508,9 +508,18 @@ inline void __fastcall Hook_VR_ShutdownInternal() {
     }
 }
 
+// The real IVRSystem Earth.exe received from SteamVR (null while emulating). Used to read the
+// controller buttons the mod's own gestures need.
+inline void* g_real_vr_system = nullptr;
+
 inline void* __fastcall Hook_VR_GetGenericInterface(const char* pchInterfaceVersion, int* peError) {
     if (!g_emulation_active && g_orig_VR_GetGenericInterface) {
-        return g_orig_VR_GetGenericInterface(pchInterfaceVersion, peError);
+        void* iface = g_orig_VR_GetGenericInterface(pchInterfaceVersion, peError);
+        if (iface && pchInterfaceVersion && std::strstr(pchInterfaceVersion, "IVRSystem")) {
+            g_real_vr_system = iface;
+            if (g_log_fn) g_log_fn("[OpenVR] Captured %s for controller button input", pchInterfaceVersion);
+        }
+        return iface;
     }
     if (peError) *peError = 0;
     if (!pchInterfaceVersion) return nullptr;
@@ -536,6 +545,54 @@ inline const char* __fastcall Hook_VR_GetVRInitErrorAsSymbol(int error) {
         return g_orig_VR_GetVRInitErrorAsSymbol(error);
     }
     return "VRInitError_None";
+}
+
+// IVRSystem vtable slots, matching the version Earth.exe requests (the emulator above serves
+// the same slots: 20 GetTrackedDeviceClass, 33 GetControllerState, 35 TriggerHapticPulse).
+constexpr int kSysSlot_GetTrackedDeviceIndexForControllerRole = 18;
+constexpr int kSysSlot_GetControllerState = 33;
+constexpr int kSysSlot_TriggerHapticPulse = 35;
+constexpr uint32_t kTrackedDeviceIndexInvalid = 0xFFFFFFFFu;
+
+using fn_GetTrackedDeviceIndexForControllerRole = uint32_t (__fastcall*)(void*, int);
+using fn_GetControllerState = bool (__fastcall*)(void*, uint32_t, VRControllerState001_t*, uint32_t);
+using fn_TriggerHapticPulse = void (__fastcall*)(void*, uint32_t, uint32_t, unsigned short);
+
+// hand: 0 = left, 1 = right (OpenVR controller roles 1 and 2).
+inline uint32_t RealControllerIndex(int hand) {
+    void** vtbl = *reinterpret_cast<void***>(g_real_vr_system);
+    auto fn = reinterpret_cast<fn_GetTrackedDeviceIndexForControllerRole>(vtbl[kSysSlot_GetTrackedDeviceIndexForControllerRole]);
+    return fn(g_real_vr_system, hand + 1);
+}
+
+// Bitmask of pressed OpenVR buttons (bit n = button id n, e.g. 7 = A/X, 1 = menu, 2 = grip).
+inline uint64_t GetControllerButtonsPressed(int hand) {
+    if (hand < 0 || hand > 1) return 0;
+    if (g_emulation_active) return g_emu_state.ctrl_buttons_pressed[hand];
+    if (!g_real_vr_system) return 0;
+    __try {
+        uint32_t idx = RealControllerIndex(hand);
+        if (idx == kTrackedDeviceIndexInvalid) return 0;
+        void** vtbl = *reinterpret_cast<void***>(g_real_vr_system);
+        auto get_state = reinterpret_cast<fn_GetControllerState>(vtbl[kSysSlot_GetControllerState]);
+        VRControllerState001_t state = {};
+        if (!get_state(g_real_vr_system, idx, &state, sizeof(state))) return 0;
+        return state.ulButtonPressed;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+inline void PulseControllerHaptic(int hand, unsigned short duration_us) {
+    if (hand < 0 || hand > 1 || g_emulation_active || !g_real_vr_system) return;
+    __try {
+        uint32_t idx = RealControllerIndex(hand);
+        if (idx == kTrackedDeviceIndexInvalid) return;
+        void** vtbl = *reinterpret_cast<void***>(g_real_vr_system);
+        auto pulse = reinterpret_cast<fn_TriggerHapticPulse>(vtbl[kSysSlot_TriggerHapticPulse]);
+        pulse(g_real_vr_system, idx, 0, duration_us);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
 }
 
 inline void PatchIATSlot(uintptr_t iat_addr, void* new_fn, void** out_orig) {

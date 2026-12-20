@@ -222,7 +222,7 @@ int main() {
         pkt.hmd_pos_kh = EarthMath::LatLonAltToKeyhole(-33.8568, 151.2153, 500.0);
         pkt.hmd_rot_kh = EarthMath::Quatd(0.0, 0.70710678, 0.0, 0.70710678).Normalized();
         pkt.ctrl_active[0] = 1;
-        pkt.ctrl_active[1] = 1;
+        pkt.ctrl_active[1] = 1 | 2; // right controller tracked AND aiming a ping
         pkt.ctrl_pos_kh[0] = pkt.hmd_pos_kh + EarthMath::Vec3d(-15000.0, -10000.0, -20000.0);
         pkt.ctrl_pos_kh[1] = pkt.hmd_pos_kh + EarthMath::Vec3d( 15000.0, -10000.0, -20000.0);
         pkt.ctrl_rot_kh[0] = pkt.hmd_rot_kh;
@@ -241,6 +241,9 @@ int main() {
         assert(friend_state.name == "TestFriendVR");
         assert(std::fabs(friend_state.interp_snap.viewer_scale - 50000.0) < 1.0);
         assert(pos_err < 1e-6);
+        assert(friend_state.interp_snap.ctrl_active[0] && friend_state.interp_snap.ctrl_active[1]);
+        assert(!friend_state.interp_snap.ctrl_aiming[0] && friend_state.interp_snap.ctrl_aiming[1]);
+        std::printf("[Test 4c'] Pointer-line aiming flag carried in pose packet (left idle, right aiming): OK\n");
 
         // 4d. Test Session Locking (prevents any new player from joining even with correct password)
         net.SetSessionLocked(true);
@@ -388,6 +391,15 @@ int main() {
         double hit_err_m = (hit_kh - tokyo_surface_kh).Length();
         std::printf("[Test 6a] Raycast Ping on Earth Sphere (Tokyo): HitError = %.4e m\n", hit_err_m);
         assert(hit_err_m < 1e-3);
+
+        // 6a'. Controller ping gesture uses the strict raycast: same hit on the ground, but aiming
+        // straight up (away from the planet) must miss so releasing there cancels the ping.
+        EarthMath::Vec3d strict_hit_kh;
+        assert(EarthMath::RaycastEarthFromStart(initial_sim, local_hmd_pos, ray_dir, strict_hit_kh));
+        assert((strict_hit_kh - tokyo_surface_kh).Length() < 1e-3);
+        EarthMath::Vec3d up_start = initial_sim.rotation.Rotate(tokyo_surface_kh.Normalized());
+        assert(!EarthMath::RaycastEarthFromStart(initial_sim, local_hmd_pos, up_start, strict_hit_kh));
+        std::printf("[Test 6a'] Strict controller raycast: ground hit matches, sky aim misses: OK\n");
 
         // 6b. Test Remote Peer Broadcasting a Location Ping (Grand Canyon) & Teleporting to Ping
         EarthMath::Vec3d canyon_kh = EarthMath::LatLonAltToKeyhole(36.0544, -112.1401, 0.0);

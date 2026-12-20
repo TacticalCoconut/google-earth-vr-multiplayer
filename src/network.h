@@ -72,7 +72,7 @@ struct PosePacket {
     EarthMath::Quatd planet_rot;
     EarthMath::Vec3d ctrl_pos_kh[2];
     EarthMath::Quatd ctrl_rot_kh[2];
-    uint8_t ctrl_active[2] = {0, 0};
+    uint8_t ctrl_active[2] = {0, 0}; // bit 0: tracked, bit 1: aiming a ping (pointer line shown bright)
     float voice_level = 0.0f;
     float color_rgb[3] = {0.2f, 0.85f, 1.0f};
 };
@@ -159,6 +159,7 @@ struct PlayerPoseSnapshot {
     EarthMath::Vec3d ctrl_pos_kh[2];
     EarthMath::Quatd ctrl_rot_kh[2];
     bool ctrl_active[2] = {false, false};
+    bool ctrl_aiming[2] = {false, false};
     uint64_t timestamp_ms = 0;
 };
 
@@ -238,6 +239,15 @@ public:
     );
 
     std::vector<RemotePlayerState> GetActiveRemotePlayers();
+
+    // Which local controllers are aiming a ping right now (bit 0 = left, bit 1 = right);
+    // sent with the pose so friends see that pointer line highlighted.
+    void SetLocalAimingMask(uint8_t mask) { local_aim_mask_.store(mask); }
+    void GetLocalColor(float out_rgb[3]) const {
+        out_rgb[0] = local_color_rgb_[0];
+        out_rgb[1] = local_color_rgb_[1];
+        out_rgb[2] = local_color_rgb_[2];
+    }
 
     // === Location Pinging & Teleportation (To Players or Pinged Locations) ===
     bool SendLocationPing(
@@ -369,6 +379,8 @@ private:
     std::mutex players_mutex_;
     std::unordered_map<uint64_t, RemotePlayerState> remote_players_;
     RemotePlayerState simulated_bot_;
+
+    std::atomic<uint8_t> local_aim_mask_{0};
 
     // Active location pings & pending teleport target
     std::mutex ping_teleport_mutex_;

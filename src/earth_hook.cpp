@@ -83,6 +83,13 @@ std::mutex g_log_mutex;
 
 bool g_key_down[256] = {};
 
+// Controller ping gesture: hold this OpenVR button to aim (your pointer line lights up for
+// everyone), release to drop a ping where it meets the Earth. 7 = A/X on Index, Quest and Rift
+// controllers; 0 turns the gesture off. Set with [Controls] PingButton in earthvr_mp.ini.
+int g_ping_button_id = 7;
+bool g_ping_aiming[2] = {false, false};
+uint64_t g_logged_buttons[2] = {0, 0};
+
 void LogMsg(const char* fmt, ...) {
     std::lock_guard<std::mutex> lock(g_log_mutex);
     if (!g_log_file && !g_dll_dir.empty()) {
@@ -108,7 +115,10 @@ void EnsureSubsystemsInitializedOnFirstFrame() {
     if (g_subsystems_initialized.exchange(true)) return;
 
     LogMsg("=== Google Earth VR Multiplayer Mod First-Frame Init ===");
-    g_renderer.LoadConfig(g_dll_dir + "\\earthvr_mp.ini");
+    const std::string ini_path = g_dll_dir + "\\earthvr_mp.ini";
+    g_renderer.LoadConfig(ini_path);
+    g_ping_button_id = GetPrivateProfileIntA("Controls", "PingButton", 7, ini_path.c_str());
+    if (g_ping_button_id < 0 || g_ping_button_id > 63) g_ping_button_id = 0;
     g_network.Initialize(&g_voice, g_dll_dir);
 
     LogMsg("Subsystems active (LocalPlayer='%s', Steam=%s, PeerID=0x%llX)",
@@ -116,6 +126,49 @@ void EnsureSubsystemsInitializedOnFirstFrame() {
            g_network.IsSteamConnected() ? "Connected" : "UDP-Fallback",
            static_cast<unsigned long long>(g_network.GetLocalPeerId()));
     LogMsg("Controls: Open in-game Google Earth VR Menu (or press TAB/F4) for the MULTIPLAYER Options Tab.");
+    LogMsg("Controls: Hold controller button %d and point to aim a ping, release to place it (0 = off).",
+           g_ping_button_id);
+}
+
+// Hold-to-aim, release-to-ping on either controller. Runs every frame, menu open or not.
+void UpdateControllerPingGesture(
+    const EarthMath::Sim3d& start_from_keyhole,
+    const EarthMath::Vec3d local_ctrl_pos[2],
+    const EarthMath::Quatd local_ctrl_rot[2],
+    const bool local_ctrl_active[2]) {
+
+    uint8_t aim_mask = 0;
+    for (int c = 0; c < 2; ++c) {
+        uint64_t buttons = EarthOpenVREmu::GetControllerButtonsPressed(c);
+        if (buttons != g_logged_buttons[c]) {
+            // Lets users find the id of a different button for [Controls] PingButton in the log.
+            static int s_button_logs = 0;
+            if (buttons != 0 && s_button_logs < 300) {
+                ++s_button_logs;
+                LogMsg("Controller %d buttons pressed: mask=0x%llX", c, static_cast<unsigned long long>(buttons));
+            }
+            g_logged_buttons[c] = buttons;
+        }
+
+        bool held = g_ping_button_id > 0 && local_ctrl_active[c] &&
+                    (buttons & (1ULL << g_ping_button_id)) != 0;
+        EarthMath::Vec3d dir = local_ctrl_rot[c].Rotate({0.0, 0.0, -1.0});
+
+        if (g_ping_aiming[c] && !held && local_ctrl_active[c]) {
+            EarthMath::Vec3d hit_kh;
+            if (EarthMath::RaycastEarthFromStart(start_from_keyhole, local_ctrl_pos[c], dir, hit_kh) &&
+                g_network.SendLocationPing(hit_kh, start_from_keyhole.GetViewerScale(), start_from_keyhole.rotation)) {
+                EarthOpenVREmu::PulseControllerHaptic(c, 3000);
+                double lat = 0.0, lon = 0.0, alt = 0.0;
+                EarthMath::KeyholeToLatLonAlt(hit_kh, lat, lon, alt);
+                LogMsg("Pinged Location (controller %d): Lat=%.4f, Lon=%.4f", c, lat, lon);
+            }
+        }
+        g_ping_aiming[c] = held;
+        if (held) aim_mask |= static_cast<uint8_t>(1u << c);
+        g_renderer.SetLocalAim(c, held, local_ctrl_pos[c], dir);
+    }
+    g_network.SetLocalAimingMask(aim_mask);
 }
 
 bool WasKeyPressed(int vk) {
@@ -178,6 +231,10 @@ void PollHotkeysAndKeyboard(
     if (WasKeyPressed(VK_F7)) {
         g_renderer.ToggleShowFloatingMarkers();
         LogMsg("Toggled Floating Markers/Nametags (F7): %s", g_renderer.GetShowFloatingMarkers() ? "ON" : "OFF");
+    }
+    if (WasKeyPressed(VK_F10)) {
+        g_renderer.ToggleShowPointerLines();
+        LogMsg("Toggled Friends' Pointer Lines (F10): %s", g_renderer.GetShowPointerLines() ? "ON" : "OFF");
     }
     if (WasKeyPressed(VK_F8)) {
         g_network.CycleTestBotMode();
@@ -415,6 +472,7 @@ void __fastcall Detour_RenderForeground(void* compositor, void* device, const fl
     PollHotkeysAndKeyboard(start_from_keyhole, local_hmd_pos, local_hmd_rot,
                            local_ctrl_pos, local_ctrl_rot, local_ctrl_active,
                            menu_input.desktop_click_pressed);
+    UpdateControllerPingGesture(start_from_keyhole, local_ctrl_pos, local_ctrl_rot, local_ctrl_active);
 
     // 5. Update 3D VR Multiplayer Options Tab raycast & button clicks
     g_renderer.UpdateMenuInteraction(menu_input, g_network, g_voice);
@@ -442,7 +500,7 @@ void __fastcall Detour_RenderForeground(void* compositor, void* device, const fl
     // 7. Render all active remote players, 3D location ping beacons, AND the 3D VR Multiplayer Options Tab into Left & Right Eye FBOs
     auto remote_players = g_network.GetActiveRemotePlayers();
     auto active_pings = g_network.GetActivePings();
-    if (!remote_players.empty() || !active_pings.empty() || g_renderer.IsMenuVisible()) {
+    if (!remote_players.empty() || !active_pings.empty() || g_renderer.IsMenuVisible() || g_renderer.IsLocalAiming()) {
         g_renderer.RenderFrame(start_from_keyhole, local_hmd_pos, eyes, remote_players, g_network, g_voice);
     }
 

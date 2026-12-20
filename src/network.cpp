@@ -1398,6 +1398,7 @@ void NetworkManager::HandleAuthenticatedPacket(
                 std::isfinite(pkt->ctrl_pos_kh[c].x) && std::isfinite(pkt->ctrl_pos_kh[c].y) && std::isfinite(pkt->ctrl_pos_kh[c].z) &&
                 std::isfinite(pkt->ctrl_rot_kh[c].x) && std::isfinite(pkt->ctrl_rot_kh[c].y) && std::isfinite(pkt->ctrl_rot_kh[c].z) && std::isfinite(pkt->ctrl_rot_kh[c].w);
             snap.ctrl_active[c] = valid_ctrl;
+            snap.ctrl_aiming[c] = valid_ctrl && (pkt->ctrl_active[c] & 2) != 0;
             snap.ctrl_pos_kh[c] = valid_ctrl ? pkt->ctrl_pos_kh[c] : pkt->hmd_pos_kh;
             snap.ctrl_rot_kh[c] = valid_ctrl ? pkt->ctrl_rot_kh[c].Normalized() : snap.hmd_rot_kh;
         }
@@ -1584,8 +1585,10 @@ void NetworkManager::UpdateLocalPoseAndPoll(
         pkt.hmd_rot_kh = hmd_kh_rot;
         pkt.planet_rot = start_from_keyhole.rotation;
 
+        const uint8_t aim_mask = local_aim_mask_.load();
         for (int c = 0; c < 2; ++c) {
-            pkt.ctrl_active[c] = local_ctrl_active[c] ? 1 : 0;
+            bool aiming = local_ctrl_active[c] && (aim_mask & (1u << c)) != 0;
+            pkt.ctrl_active[c] = static_cast<uint8_t>((local_ctrl_active[c] ? 1 : 0) | (aiming ? 2 : 0));
             pkt.ctrl_pos_kh[c] = start_from_keyhole.TransformPointFromStartToKeyhole(local_ctrl_start_pos[c]);
             pkt.ctrl_rot_kh[c] = start_from_keyhole.TransformRotFromStartToKeyhole(local_ctrl_start_rot[c]);
         }
@@ -1624,6 +1627,7 @@ std::vector<RemotePlayerState> NetworkManager::GetActiveRemotePlayers() {
 
             for (int c = 0; c < 2; ++c) {
                 p.interp_snap.ctrl_active[c] = p.target_snap.ctrl_active[c];
+                p.interp_snap.ctrl_aiming[c] = p.target_snap.ctrl_aiming[c];
                 p.interp_snap.ctrl_pos_kh[c] = p.prev_snap.ctrl_pos_kh[c] + (p.target_snap.ctrl_pos_kh[c] - p.prev_snap.ctrl_pos_kh[c]) * alpha;
                 p.interp_snap.ctrl_rot_kh[c] = EarthMath::Quatd::Slerp(p.prev_snap.ctrl_rot_kh[c], p.target_snap.ctrl_rot_kh[c], alpha);
             }

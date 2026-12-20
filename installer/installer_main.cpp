@@ -45,12 +45,20 @@ constexpr const char* kDefaultIniContents =
     ";   F7       = Toggle Floating Nametags & Distance/Scale Readouts\r\n"
     ";   F8       = Cycle Solo Simulated Friend Test Bot\r\n"
     ";   F9       = Toggle Microphone Mute\r\n"
+    ";   F10      = Toggle Friends' Pointer Lines\r\n"
     "UDPPort=27088\r\n"
+    "\r\n"
+    "[Controls]\r\n"
+    "; Hold this controller button and point to aim a ping (friends see your line light up),\r\n"
+    "; release to place it. OpenVR button id: 7 = A/X (Index, Quest, Rift), 1 = menu/B/Y,\r\n"
+    "; 2 = grip, 32 = touchpad/stick click. 0 = off. Pressed buttons are listed in earthvr_mp.log.\r\n"
+    "PingButton=7\r\n"
     "\r\n"
     "[Visuals]\r\n"
     "Show3DAvatars=1\r\n"
     "ShowXRayThroughEarth=1\r\n"
-    "ShowFloatingMarkers=1\r\n";
+    "ShowFloatingMarkers=1\r\n"
+    "ShowPointerLines=1\r\n";
 
 struct AppState {
     HWND hwnd = nullptr;
