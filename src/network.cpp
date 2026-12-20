@@ -1,6 +1,7 @@
 #include "network.h"
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cmath>
 #include <algorithm>
 
@@ -25,6 +26,10 @@ using fn_SteamAPI_ISteamUser_GetSteamID = uint64_t (*)(void*);
 
 using fn_SteamAPI_SteamFriends_v017 = void* (*)();
 using fn_SteamAPI_ISteamFriends_GetPersonaName = const char* (*)(void*);
+using fn_SteamAPI_ISteamFriends_GetFriendCount = int (*)(void*, int);
+using fn_SteamAPI_ISteamFriends_GetFriendByIndex = uint64_t (*)(void*, int, int);
+using fn_SteamAPI_ISteamFriends_GetFriendGamePlayed = bool (*)(void*, uint64_t, void*);
+using fn_SteamAPI_ISteamFriends_GetFriendPersonaName = const char* (*)(void*, uint64_t);
 
 using fn_SteamAPI_SteamMatchmaking_v009 = void* (*)();
 using fn_SteamAPI_ISteamMatchmaking_AddRequestLobbyListStringFilter = void (*)(void*, const char*, const char*, int);
@@ -40,6 +45,7 @@ using fn_SteamAPI_ISteamMatchmaking_SetLobbyJoinable = bool (*)(void*, uint64_t,
 using fn_SteamAPI_ISteamMatchmaking_GetLobbyOwner = uint64_t (*)(void*, uint64_t);
 using fn_SteamAPI_ISteamMatchmaking_GetNumLobbyMembers = int (*)(void*, uint64_t);
 using fn_SteamAPI_ISteamMatchmaking_GetLobbyMemberLimit = int (*)(void*, uint64_t);
+using fn_SteamAPI_ISteamMatchmaking_RequestLobbyData = bool (*)(void*, uint64_t);
 
 using fn_SteamAPI_SteamNetworking_v006 = void* (*)();
 using fn_SteamAPI_ISteamNetworking_AllowP2PPacketRelay = bool (*)(void*, bool);
@@ -64,6 +70,10 @@ struct SteamProcs {
 
     fn_SteamAPI_SteamFriends_v017 SteamFriends = nullptr;
     fn_SteamAPI_ISteamFriends_GetPersonaName GetPersonaName = nullptr;
+    fn_SteamAPI_ISteamFriends_GetFriendCount GetFriendCount = nullptr;
+    fn_SteamAPI_ISteamFriends_GetFriendByIndex GetFriendByIndex = nullptr;
+    fn_SteamAPI_ISteamFriends_GetFriendGamePlayed GetFriendGamePlayed = nullptr;
+    fn_SteamAPI_ISteamFriends_GetFriendPersonaName GetFriendPersonaName = nullptr;
 
     fn_SteamAPI_SteamMatchmaking_v009 SteamMatchmaking = nullptr;
     fn_SteamAPI_ISteamMatchmaking_AddRequestLobbyListStringFilter AddRequestLobbyListStringFilter = nullptr;
@@ -79,6 +89,7 @@ struct SteamProcs {
     fn_SteamAPI_ISteamMatchmaking_GetLobbyOwner GetLobbyOwner = nullptr;
     fn_SteamAPI_ISteamMatchmaking_GetNumLobbyMembers GetNumLobbyMembers = nullptr;
     fn_SteamAPI_ISteamMatchmaking_GetLobbyMemberLimit GetLobbyMemberLimit = nullptr;
+    fn_SteamAPI_ISteamMatchmaking_RequestLobbyData RequestLobbyData = nullptr;
 
     fn_SteamAPI_SteamNetworking_v006 SteamNetworking = nullptr;
     fn_SteamAPI_ISteamNetworking_AllowP2PPacketRelay AllowP2PPacketRelay = nullptr;
@@ -122,7 +133,49 @@ struct LobbyEnter_t {
 struct P2PSessionRequest_t {
     uint64_t m_steamIDRemote;
 };
+
+struct P2PSessionConnectFail_t {
+    uint64_t m_steamIDRemote;
+    uint8_t m_eP2PSessionError;
+};
+
+struct LobbyDataUpdate_t {
+    uint64_t m_ulSteamIDLobby;
+    uint64_t m_ulSteamIDMember;
+    uint8_t m_bSuccess;
+};
+
+// Posted when the user clicks "Join Game" on a friend or accepts a Steam invite while Earth VR is running
+struct GameLobbyJoinRequested_t {
+    uint64_t m_steamIDLobby;
+    uint64_t m_steamIDFriend;
+};
+
+struct FriendGameInfo_t {
+    uint64_t m_gameID;
+    uint32_t m_unGameIP;
+    uint16_t m_usGamePort;
+    uint16_t m_usQueryPort;
+    uint64_t m_steamIDLobby;
+};
 #pragma pack(pop)
+
+constexpr int kCallback_GameLobbyJoinRequested = 333;
+constexpr int kCallback_LobbyDataUpdate = 505;
+constexpr int kCallback_P2PSessionConnectFail = 1203;
+constexpr int kEFriendFlagImmediate = 4;
+constexpr uint32_t kEChatRoomEnterResponseSuccess = 1;
+constexpr uint64_t kJoinTimeoutMs = 20000; // SDR relay route setup can take several seconds over the internet
+
+// When Steam launches the game from a friend's "Join Game" / invite, it appends "+connect_lobby <id>"
+uint64_t ParseConnectLobbyArg(const char* cmdline) {
+    if (!cmdline) return 0;
+    const char* p = std::strstr(cmdline, "+connect_lobby");
+    if (!p) return 0;
+    p += std::strlen("+connect_lobby");
+    while (*p == ' ' || *p == '\t' || *p == '"') ++p;
+    return std::strtoull(p, nullptr, 10);
+}
 
 constexpr int kCallback_LobbyEnter = 504;
 constexpr int kCallback_LobbyMatchList = 510;
@@ -219,6 +272,14 @@ bool NetworkManager::Initialize(EarthVoice::GlobalVoiceManager* voice_mgr, const
     session_state_.store(SessionState::Offline);
     SetStatusMessage("OFFLINE - USE MULTIPLAYER TAB TO HOST OR JOIN");
 
+    // Game was launched by Steam from a friend's "Join Game" or an accepted invite
+    if (steam_initialized_.load()) {
+        uint64_t launch_lobby = ParseConnectLobbyArg(GetCommandLineA());
+        if (launch_lobby != 0) {
+            JoinSteamLobbyFromFriend(launch_lobby, "");
+        }
+    }
+
     initialized_.store(true);
     return true;
 }
@@ -295,6 +356,10 @@ bool NetworkManager::InitSteamworks(const std::string& dll_dir) {
 
     LOAD_STEAM_PROC(SteamFriends, "SteamAPI_SteamFriends_v017");
     LOAD_STEAM_PROC(GetPersonaName, "SteamAPI_ISteamFriends_GetPersonaName");
+    LOAD_STEAM_PROC(GetFriendCount, "SteamAPI_ISteamFriends_GetFriendCount");
+    LOAD_STEAM_PROC(GetFriendByIndex, "SteamAPI_ISteamFriends_GetFriendByIndex");
+    LOAD_STEAM_PROC(GetFriendGamePlayed, "SteamAPI_ISteamFriends_GetFriendGamePlayed");
+    LOAD_STEAM_PROC(GetFriendPersonaName, "SteamAPI_ISteamFriends_GetFriendPersonaName");
 
     LOAD_STEAM_PROC(SteamMatchmaking, "SteamAPI_SteamMatchmaking_v009");
     LOAD_STEAM_PROC(AddRequestLobbyListStringFilter, "SteamAPI_ISteamMatchmaking_AddRequestLobbyListStringFilter");
@@ -310,6 +375,7 @@ bool NetworkManager::InitSteamworks(const std::string& dll_dir) {
     LOAD_STEAM_PROC(GetLobbyOwner, "SteamAPI_ISteamMatchmaking_GetLobbyOwner");
     LOAD_STEAM_PROC(GetNumLobbyMembers, "SteamAPI_ISteamMatchmaking_GetNumLobbyMembers");
     LOAD_STEAM_PROC(GetLobbyMemberLimit, "SteamAPI_ISteamMatchmaking_GetLobbyMemberLimit");
+    LOAD_STEAM_PROC(RequestLobbyData, "SteamAPI_ISteamMatchmaking_RequestLobbyData");
 
     LOAD_STEAM_PROC(SteamNetworking, "SteamAPI_SteamNetworking_v006");
     LOAD_STEAM_PROC(AllowP2PPacketRelay, "SteamAPI_ISteamNetworking_AllowP2PPacketRelay");
@@ -571,6 +637,27 @@ void NetworkManager::RefreshPublicSessions() {
     } else {
         SetStatusMessage("SEARCHING FOR PUBLIC SESSIONS...");
     }
+    // Find lobbies your Steam friends are in right now (works even if they are not in the
+    // first page of the worldwide list). Their lobby data arrives via LobbyDataUpdate_t.
+    if (steam_initialized_.load() && steam_friends_ && steam_matchmaking_ &&
+        g_steam.GetFriendCount && g_steam.GetFriendByIndex && g_steam.GetFriendGamePlayed && g_steam.RequestLobbyData) {
+        std::unordered_map<uint64_t, std::string> found_friend_lobbies;
+        uint64_t own_lobby = current_lobby_id_.load();
+        int friend_count = g_steam.GetFriendCount(steam_friends_, kEFriendFlagImmediate);
+        for (int i = 0; i < friend_count; ++i) {
+            uint64_t friend_id = g_steam.GetFriendByIndex(steam_friends_, i, kEFriendFlagImmediate);
+            FriendGameInfo_t game = {};
+            if (friend_id == 0 || !g_steam.GetFriendGamePlayed(steam_friends_, friend_id, &game)) continue;
+            if ((game.m_gameID & 0xFFFFFFULL) != kEarthVrAppId) continue;
+            if (game.m_steamIDLobby == 0 || game.m_steamIDLobby == own_lobby) continue;
+            const char* fname = g_steam.GetFriendPersonaName ? g_steam.GetFriendPersonaName(steam_friends_, friend_id) : "";
+            found_friend_lobbies[game.m_steamIDLobby] = EarthSecurity::SanitizeDisplayString(fname, 32, "Friend");
+            g_steam.RequestLobbyData(steam_matchmaking_, game.m_steamIDLobby);
+        }
+        std::lock_guard<std::mutex> lock(browser_mutex_);
+        friend_lobbies_ = std::move(found_friend_lobbies);
+    }
+
     if (steam_initialized_.load() && steam_matchmaking_ &&
         g_steam.AddRequestLobbyListStringFilter && g_steam.RequestLobbyList) {
         if (g_steam.AddRequestLobbyListDistanceFilter) {
@@ -584,6 +671,111 @@ void NetworkManager::RefreshPublicSessions() {
     } else {
         SetStatusMessage("FOUND " + std::to_string(current_count) + " PUBLIC SESSION(S)");
     }
+}
+
+bool NetworkManager::ReadSteamLobbySession(uint64_t lobby_id, PublicSessionInfo& out) {
+    if (lobby_id == 0 || !steam_matchmaking_ || !g_steam.GetLobbyData) return false;
+    auto lobby_str = [&](const char* key) -> const char* {
+        const char* v = g_steam.GetLobbyData(steam_matchmaking_, lobby_id, key);
+        return v ? v : "";
+    };
+    if (std::strcmp(lobby_str("earthvr_mp_app"), "evrmp_v2") != 0) return false;
+
+    out = {};
+    out.lobby_id = lobby_id;
+    out.is_locked = (lobby_str("locked")[0] == '1');
+    out.host_name = EarthSecurity::SanitizeDisplayString(lobby_str("host_name"), 32, "Steam Host");
+    out.has_password = (lobby_str("pw_required")[0] == '1');
+    out.pw_salt = EarthSecurity::SanitizeDisplayString(lobby_str("pw_salt"), 40, "");
+    out.member_count = g_steam.GetNumLobbyMembers ? g_steam.GetNumLobbyMembers(steam_matchmaking_, lobby_id) : 1;
+    out.max_members = g_steam.GetLobbyMemberLimit ? g_steam.GetLobbyMemberLimit(steam_matchmaking_, lobby_id) : 16;
+    if (out.member_count <= 0) out.member_count = 1;
+    if (out.max_members <= 0) out.max_members = 16;
+    out.last_seen_ms = GetTickCount64();
+    return true;
+}
+
+void NetworkManager::SortSessionsLocked() {
+    std::stable_partition(public_sessions_.begin(), public_sessions_.end(),
+                          [](const PublicSessionInfo& s) { return s.is_friend; });
+}
+
+void NetworkManager::UpsertSessionLocked(const PublicSessionInfo& info) {
+    for (auto& s : public_sessions_) {
+        if (s.lobby_id == info.lobby_id) {
+            s = info;
+            SortSessionsLocked();
+            return;
+        }
+    }
+    if (public_sessions_.size() < 32) {
+        public_sessions_.push_back(info);
+        SortSessionsLocked();
+    }
+}
+
+void NetworkManager::JoinSteamLobbyFromFriend(uint64_t lobby_id, const std::string& friend_name) {
+    if (lobby_id == 0) return;
+    {
+        std::lock_guard<std::mutex> lock(browser_mutex_);
+        friend_lobbies_[lobby_id] = friend_name.empty() ? "Friend" : friend_name;
+    }
+    JoinPublicSession(lobby_id, "");
+    SetStatusMessage(friend_name.empty() ? "JOINING FRIEND'S SESSION..." : "JOINING " + friend_name + "'S SESSION...");
+}
+
+void NetworkManager::HandleSteamLobbyEntered(uint64_t lid, uint32_t enter_response) {
+    if (lid == 0 || session_state_.load() != SessionState::Joining) return;
+    if (enter_response != kEChatRoomEnterResponseSuccess) {
+        CloseServerOrLeave();
+        SetStatusMessage("JOIN FAILED: SESSION IS FULL OR NO LONGER EXISTS");
+        return;
+    }
+    if (!g_steam.GetLobbyOwner) return;
+    uint64_t owner_id = g_steam.GetLobbyOwner(steam_matchmaking_, lid);
+    if (owner_id == 0 || owner_id == local_peer_id_) return;
+
+    PublicSessionInfo lobby_info;
+    bool is_mod_lobby = ReadSteamLobbySession(lid, lobby_info);
+    if (!is_mod_lobby) {
+        CloseServerOrLeave();
+        SetStatusMessage("JOIN FAILED: NOT A GOOGLE EARTH VR MULTIPLAYER SESSION");
+        return;
+    }
+
+    std::string pwd;
+    {
+        std::lock_guard<std::mutex> lock(session_mutex_);
+        if (!lobby_info.pw_salt.empty()) password_salt_ = lobby_info.pw_salt;
+        pwd = pending_join_password_;
+    }
+
+    // Joined through a Steam invite / "Join Game" without a password: put the session in the
+    // browser so the player can pick JOIN [PW] and type it on the keypad, instead of failing.
+    if (lobby_info.has_password && pwd.empty()) {
+        CloseServerOrLeave();
+        {
+            std::lock_guard<std::mutex> lock(browser_mutex_);
+            auto it = friend_lobbies_.find(lid);
+            lobby_info.is_friend = (it != friend_lobbies_.end());
+            UpsertSessionLocked(lobby_info);
+        }
+        SetStatusMessage("SESSION NEEDS A PASSWORD - CLICK JOIN [PW] IN THE LIST");
+        return;
+    }
+
+    session_host_id_.store(owner_id);
+    if (steam_networking_ && g_steam.AcceptP2PSessionWithUser) {
+        g_steam.AcceptP2PSessionWithUser(steam_networking_, owner_id);
+    }
+    JoinRequestPacket req = {};
+    req.hdr.type = kPacketJoinRequest;
+    req.hdr.sender_id = local_peer_id_;
+    req.lobby_id = lid;
+    std::snprintf(req.player_name, sizeof(req.player_name), "%s", local_player_name_.c_str());
+    EarthSecurity::ComputeJoinAuthHash(GetCurrentPasswordSalt(), pwd, local_peer_id_, lid, req.auth_hash);
+    SendDirectPacket(owner_id, &req, sizeof(req), true, 0);
+    SetStatusMessage("AUTHENTICATING WITH HOST...");
 }
 
 std::vector<PublicSessionInfo> NetworkManager::GetPublicSessions() {
@@ -806,73 +998,78 @@ void NetworkManager::PollSteamCallbacksAndPackets() {
                 } else if (completed->m_iCallback == kCallback_LobbyMatchList) {
                     LobbyMatchList_t list = {};
                     if (g_steam.ManualDispatch_GetAPICallResult(steam_pipe_, completed->m_hAsyncCall, &list, sizeof(list), kCallback_LobbyMatchList, &failed) && !failed) {
-                        std::vector<PublicSessionInfo> found_list;
-                        uint32_t count = std::min(list.m_nLobbiesMatching, 32u);
-                        for (uint32_t i = 0; i < count; ++i) {
-                            uint64_t lid = g_steam.GetLobbyByIndex ? g_steam.GetLobbyByIndex(steam_matchmaking_, static_cast<int>(i)) : 0;
-                            if (lid == 0 || lid == current_lobby_id_.load()) continue;
-
-                            const char* locked_str = g_steam.GetLobbyData ? g_steam.GetLobbyData(steam_matchmaking_, lid, "locked") : "0";
-                            if (locked_str && locked_str[0] == '1') continue; // Skip locked sessions
-
-                            PublicSessionInfo info;
-                            info.lobby_id = lid;
-                            info.host_id = g_steam.GetLobbyOwner ? g_steam.GetLobbyOwner(steam_matchmaking_, lid) : 0;
-                            const char* hname = g_steam.GetLobbyData ? g_steam.GetLobbyData(steam_matchmaking_, lid, "host_name") : "";
-                            info.host_name = EarthSecurity::SanitizeDisplayString(hname, 32, "Steam Host");
-                            const char* pw_req = g_steam.GetLobbyData ? g_steam.GetLobbyData(steam_matchmaking_, lid, "pw_required") : "0";
-                            info.has_password = (pw_req && pw_req[0] == '1');
-                            const char* salt = g_steam.GetLobbyData ? g_steam.GetLobbyData(steam_matchmaking_, lid, "pw_salt") : "";
-                            info.pw_salt = EarthSecurity::SanitizeDisplayString(salt, 40, "");
-                            info.member_count = g_steam.GetNumLobbyMembers ? g_steam.GetNumLobbyMembers(steam_matchmaking_, lid) : 1;
-                            info.max_members = g_steam.GetLobbyMemberLimit ? g_steam.GetLobbyMemberLimit(steam_matchmaking_, lid) : 16;
-                            if (info.max_members <= 0) info.max_members = 16;
-                            info.last_seen_ms = GetTickCount64();
-                            found_list.push_back(info);
-                        }
+                        size_t total = 0;
+                        size_t friends = 0;
                         {
                             std::lock_guard<std::mutex> lock(browser_mutex_);
-                            // Preserve any recent LAN sessions while updating Steam sessions
-                            for (const auto& existing : public_sessions_) {
-                                if (existing.is_lan_session && GetTickCount64() - existing.last_seen_ms < 5000) {
-                                    found_list.push_back(existing);
+                            std::vector<PublicSessionInfo> previous = std::move(public_sessions_);
+                            public_sessions_.clear();
+                            uint32_t count = std::min(list.m_nLobbiesMatching, 32u);
+                            for (uint32_t i = 0; i < count; ++i) {
+                                uint64_t lid = g_steam.GetLobbyByIndex ? g_steam.GetLobbyByIndex(steam_matchmaking_, static_cast<int>(i)) : 0;
+                                if (lid == 0 || lid == current_lobby_id_.load()) continue;
+                                PublicSessionInfo info;
+                                if (!ReadSteamLobbySession(lid, info) || info.is_locked) continue;
+                                info.is_friend = friend_lobbies_.count(lid) > 0;
+                                UpsertSessionLocked(info);
+                            }
+                            // Keep recent LAN sessions, and friends' lobbies whose data already arrived
+                            // via LobbyDataUpdate_t but that were not in this page of the worldwide list
+                            for (const auto& existing : previous) {
+                                bool keep_lan = existing.is_lan_session && GetTickCount64() - existing.last_seen_ms < 5000;
+                                bool keep_friend = !existing.is_lan_session && friend_lobbies_.count(existing.lobby_id) > 0;
+                                if (keep_lan || keep_friend) {
+                                    bool already = false;
+                                    for (const auto& s : public_sessions_) already = already || (s.lobby_id == existing.lobby_id);
+                                    if (!already) UpsertSessionLocked(existing);
                                 }
                             }
-                            public_sessions_ = std::move(found_list);
+                            total = public_sessions_.size();
+                            for (const auto& s : public_sessions_) friends += s.is_friend ? 1 : 0;
                         }
-                        SetStatusMessage("FOUND " + std::to_string(public_sessions_.size()) + " OPEN SESSION(S)");
+                        SetStatusMessage("FOUND " + std::to_string(total) + " OPEN SESSION(S)" +
+                                         (friends > 0 ? " - " + std::to_string(friends) + " FROM FRIENDS" : ""));
                     }
                 } else if (completed->m_iCallback == kCallback_LobbyEnter) {
                     LobbyEnter_t entered = {};
                     if (g_steam.ManualDispatch_GetAPICallResult(steam_pipe_, completed->m_hAsyncCall, &entered, sizeof(entered), kCallback_LobbyEnter, &failed) && !failed) {
-                        uint64_t lid = entered.m_ulSteamIDLobby;
-                        if (lid != 0 && session_state_.load() == SessionState::Joining && g_steam.GetLobbyOwner) {
-                            uint64_t owner_id = g_steam.GetLobbyOwner(steam_matchmaking_, lid);
-                            if (owner_id != 0 && owner_id != local_peer_id_) {
-                                session_host_id_.store(owner_id);
-                                const char* salt = g_steam.GetLobbyData ? g_steam.GetLobbyData(steam_matchmaking_, lid, "pw_salt") : "";
-                                std::string salt_str = EarthSecurity::SanitizeDisplayString(salt, 40, "");
-                                std::string pwd;
-                                {
-                                    std::lock_guard<std::mutex> lock(session_mutex_);
-                                    if (!salt_str.empty()) password_salt_ = salt_str;
-                                    else salt_str = password_salt_;
-                                    pwd = pending_join_password_;
-                                }
-                                if (steam_networking_ && g_steam.AcceptP2PSessionWithUser) {
-                                    g_steam.AcceptP2PSessionWithUser(steam_networking_, owner_id);
-                                }
-                                JoinRequestPacket req = {};
-                                req.hdr.type = kPacketJoinRequest;
-                                req.hdr.sender_id = local_peer_id_;
-                                req.lobby_id = lid;
-                                std::snprintf(req.player_name, sizeof(req.player_name), "%s", local_player_name_.c_str());
-                                EarthSecurity::ComputeJoinAuthHash(salt_str, pwd, local_peer_id_, lid, req.auth_hash);
-                                SendDirectPacket(owner_id, &req, sizeof(req), true, 0);
-                                SetStatusMessage("AUTHENTICATING WITH HOST...");
-                            }
+                        HandleSteamLobbyEntered(entered.m_ulSteamIDLobby, entered.m_EChatRoomEnterResponse);
+                    } else if (session_state_.load() == SessionState::Joining) {
+                        CloseServerOrLeave();
+                        SetStatusMessage("JOIN FAILED: COULD NOT ENTER STEAM LOBBY");
+                    }
+                }
+            } else if (msg.m_iCallback == kCallback_GameLobbyJoinRequested && msg.m_pubParam) {
+                // "Join Game" on a friend in the Steam friends list, or an accepted Steam invite
+                auto* req = reinterpret_cast<const GameLobbyJoinRequested_t*>(msg.m_pubParam);
+                const char* fname = (steam_friends_ && g_steam.GetFriendPersonaName)
+                    ? g_steam.GetFriendPersonaName(steam_friends_, req->m_steamIDFriend) : "";
+                JoinSteamLobbyFromFriend(req->m_steamIDLobby, EarthSecurity::SanitizeDisplayString(fname, 32, ""));
+            } else if (msg.m_iCallback == kCallback_LobbyDataUpdate && msg.m_pubParam) {
+                // Lobby data for a friend's lobby requested in RefreshPublicSessions()
+                auto* upd = reinterpret_cast<const LobbyDataUpdate_t*>(msg.m_pubParam);
+                uint64_t lid = upd->m_ulSteamIDLobby;
+                if (upd->m_ulSteamIDMember == lid && lid != current_lobby_id_.load()) {
+                    std::lock_guard<std::mutex> lock(browser_mutex_);
+                    auto fit = friend_lobbies_.find(lid);
+                    if (fit != friend_lobbies_.end()) {
+                        PublicSessionInfo info;
+                        if (upd->m_bSuccess && ReadSteamLobbySession(lid, info) && !info.is_locked) {
+                            info.is_friend = true;
+                            UpsertSessionLocked(info);
+                        } else {
+                            public_sessions_.erase(std::remove_if(public_sessions_.begin(), public_sessions_.end(),
+                                [lid](const PublicSessionInfo& s) { return s.lobby_id == lid; }), public_sessions_.end());
                         }
                     }
+                }
+            } else if (msg.m_iCallback == kCallback_P2PSessionConnectFail && msg.m_pubParam) {
+                auto* fail = reinterpret_cast<const P2PSessionConnectFail_t*>(msg.m_pubParam);
+                SessionState st = session_state_.load();
+                if ((st == SessionState::Joining || st == SessionState::InSession) &&
+                    fail->m_steamIDRemote == session_host_id_.load()) {
+                    CloseServerOrLeave();
+                    SetStatusMessage("LOST CONNECTION TO HOST (STEAM P2P FAILED)");
                 }
             }
             g_steam.ManualDispatch_FreeLastCallback(steam_pipe_);
@@ -1347,7 +1544,7 @@ void NetworkManager::UpdateLocalPoseAndPoll(
     PollUdpPackets();
 
     uint64_t now = GetTickCount64();
-    if (session_state_.load() == SessionState::Joining && now - join_start_ms_ > 8000) {
+    if (session_state_.load() == SessionState::Joining && now - join_start_ms_ > kJoinTimeoutMs) {
         CloseServerOrLeave();
         SetStatusMessage("JOIN TIMED OUT");
     }

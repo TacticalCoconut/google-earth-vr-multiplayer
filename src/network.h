@@ -146,6 +146,7 @@ struct PublicSessionInfo {
     bool is_locked = false;
     std::string pw_salt;
     bool is_lan_session = false;
+    bool is_friend = false; // Hosted by (or joined via) one of your Steam friends
     sockaddr_in lan_addr = {};
     uint64_t last_seen_ms = 0;
 };
@@ -281,6 +282,11 @@ private:
     bool InitUdpSocket();
 
     void PollSteamCallbacksAndPackets();
+    void HandleSteamLobbyEntered(uint64_t lobby_id, uint32_t enter_response);
+    void JoinSteamLobbyFromFriend(uint64_t lobby_id, const std::string& friend_name);
+    bool ReadSteamLobbySession(uint64_t lobby_id, PublicSessionInfo& out);
+    void UpsertSessionLocked(const PublicSessionInfo& info); // Requires browser_mutex_
+    void SortSessionsLocked();                               // Requires browser_mutex_
     void PollUdpPackets();
     void BroadcastPoseAndPeerList(const PosePacket& pose_pkt);
     void BroadcastVoicePacket(const uint8_t* adpcm_data, size_t len);
@@ -337,6 +343,7 @@ private:
 
     // Discovered public sessions
     std::vector<PublicSessionInfo> public_sessions_;
+    std::unordered_map<uint64_t, std::string> friend_lobbies_; // Steam lobby id -> friend's persona name
     std::mutex browser_mutex_;
 
     // Optional local/LAN UDP fallback (only enabled if configured or testing)

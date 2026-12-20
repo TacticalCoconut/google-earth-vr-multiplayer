@@ -1564,7 +1564,7 @@ void StereoAvatarRenderer::RenderMultiplayerMenuForEye(
                     }
                 }
             } else if (state == EarthNet::SessionState::Offline) {
-                AppendBillboardText(ui_verts, "OPEN PUBLIC SESSIONS (STEAM LOBBY BROWSER)",
+                AppendBillboardText(ui_verts, "FRIENDS + PUBLIC SESSIONS (STEAM, ONLINE)",
                                     to_eye(-0.04f, 0.072f, 0.0035f),
                                     panel_right_, panel_up_, 0.013f,
                                     0.65f, 0.82f, 1.0f, 0.95f);
@@ -1584,7 +1584,8 @@ void StereoAvatarRenderer::RenderMultiplayerMenuForEye(
                                             0.09f, 0.12f, 0.18f, 0.92f);
 
                         char row_txt[96];
-                        std::snprintf(row_txt, sizeof(row_txt), "%s (%d/%d) %s",
+                        std::snprintf(row_txt, sizeof(row_txt), "%s%s (%d/%d) %s",
+                                      sessions[i].is_friend ? "[FRIEND] " : "",
                                       sessions[i].host_name.c_str(),
                                       sessions[i].member_count,
                                       sessions[i].max_members,
