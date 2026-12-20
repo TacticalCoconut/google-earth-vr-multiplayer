@@ -88,6 +88,10 @@ bool g_key_down[256] = {};
 // controllers; 0 turns the gesture off. Set with [Controls] PingButton in earthvr_mp.ini.
 int g_ping_button_id = 7;
 bool g_ping_aiming[2] = {false, false};
+// Pulling the trigger while holding the ping button teleports to the latest ping instead,
+// and that hold then ends without placing a ping.
+bool g_ping_cancelled[2] = {false, false};
+bool g_prev_trigger[2] = {false, false};
 uint64_t g_logged_buttons[2] = {0, 0};
 
 void LogMsg(const char* fmt, ...) {
@@ -130,12 +134,16 @@ void EnsureSubsystemsInitializedOnFirstFrame() {
            g_ping_button_id);
 }
 
-// Hold-to-aim, release-to-ping on either controller. Runs every frame, menu open or not.
+// Hold-to-aim, release-to-ping on either controller; trigger while holding = teleport to the
+// latest ping. Runs every frame, menu open or not.
 void UpdateControllerPingGesture(
     const EarthMath::Sim3d& start_from_keyhole,
+    const EarthMath::Vec3d& hmd_pos,
+    const EarthMath::Quatd& hmd_rot,
     const EarthMath::Vec3d local_ctrl_pos[2],
     const EarthMath::Quatd local_ctrl_rot[2],
-    const bool local_ctrl_active[2]) {
+    const bool local_ctrl_active[2],
+    const bool trigger_down[2]) {
 
     uint8_t aim_mask = 0;
     for (int c = 0; c < 2; ++c) {
@@ -154,7 +162,17 @@ void UpdateControllerPingGesture(
                     (buttons & (1ULL << g_ping_button_id)) != 0;
         EarthMath::Vec3d dir = local_ctrl_rot[c].Rotate({0.0, 0.0, -1.0});
 
-        if (g_ping_aiming[c] && !held && local_ctrl_active[c]) {
+        bool trigger_pressed = trigger_down[c] && !g_prev_trigger[c];
+        g_prev_trigger[c] = trigger_down[c];
+        if (held && trigger_pressed && !g_ping_cancelled[c]) {
+            g_ping_cancelled[c] = true;
+            if (g_network.RequestTeleportToPing(0, hmd_pos, hmd_rot)) {
+                EarthOpenVREmu::PulseControllerHaptic(c, 3999);
+                LogMsg("Requested Teleport to Latest Ping (controller %d: ping button + trigger)", c);
+            }
+        }
+
+        if (g_ping_aiming[c] && !held && local_ctrl_active[c] && !g_ping_cancelled[c]) {
             EarthMath::Vec3d hit_kh;
             if (EarthMath::RaycastEarthFromStart(start_from_keyhole, local_ctrl_pos[c], dir, hit_kh) &&
                 g_network.SendLocationPing(hit_kh, start_from_keyhole.GetViewerScale(), start_from_keyhole.rotation)) {
@@ -164,9 +182,11 @@ void UpdateControllerPingGesture(
                 LogMsg("Pinged Location (controller %d): Lat=%.4f, Lon=%.4f", c, lat, lon);
             }
         }
+        if (!held) g_ping_cancelled[c] = false;
         g_ping_aiming[c] = held;
-        if (held) aim_mask |= static_cast<uint8_t>(1u << c);
-        g_renderer.SetLocalAim(c, held, local_ctrl_pos[c], dir);
+        bool show_aim = held && !g_ping_cancelled[c];
+        if (show_aim) aim_mask |= static_cast<uint8_t>(1u << c);
+        g_renderer.SetLocalAim(c, show_aim, local_ctrl_pos[c], dir);
     }
     g_network.SetLocalAimingMask(aim_mask);
 }
@@ -472,7 +492,9 @@ void __fastcall Detour_RenderForeground(void* compositor, void* device, const fl
     PollHotkeysAndKeyboard(start_from_keyhole, local_hmd_pos, local_hmd_rot,
                            local_ctrl_pos, local_ctrl_rot, local_ctrl_active,
                            menu_input.desktop_click_pressed);
-    UpdateControllerPingGesture(start_from_keyhole, local_ctrl_pos, local_ctrl_rot, local_ctrl_active);
+    UpdateControllerPingGesture(start_from_keyhole, local_hmd_pos, local_hmd_rot,
+                                local_ctrl_pos, local_ctrl_rot, local_ctrl_active,
+                                menu_input.ctrl_trigger_down);
 
     // 5. Update 3D VR Multiplayer Options Tab raycast & button clicks
     g_renderer.UpdateMenuInteraction(menu_input, g_network, g_voice);

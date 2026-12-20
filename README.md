@@ -45,7 +45,7 @@ Real-time **6DoF VR Multiplayer**, **Global Voice Chat**, **X-Ray Planetary Visi
 - Displays a real-time audio-reactive **Voice Halo** and visor eye-lights on speaking players' VR headsets, plus a live **`[MIC]`** indicator on their floating nametag (`F9` or menu button to mute/unmute).
 
 ### 4. Location Pinging & Instant Planetary Teleportation (To Friends or Pinged Locations)
-- **Ping without opening a menu**: Hold **A/X** on your controller and point at the Earth — your aim line and target dot appear (and light up for your friends) — then let go to drop the ping there, with a short controller vibration. Pointing at the sky and letting go cancels. The button is set by `PingButton` under `[Controls]` in `earthvr_mp.ini`.
+- **Ping without opening a menu**: Hold **A/X** on your controller and point at the Earth — your aim line and target dot appear (and light up for your friends) — then let go to drop the ping there, with a short controller vibration. Pointing at the sky and letting go cancels. **Pull the trigger while holding A/X** to teleport straight to the latest ping instead. The button is set by `PingButton` under `[Controls]` in `earthvr_mp.ini`.
 - **Friends' pointer lines**: Every friend's controllers show a faint line to where they're pointing on the Earth, turning bright with a target dot while they aim a ping. Toggle with **`F10`** or **`[F10 LINES]`** on the menu (`ShowPointerLines` in `earthvr_mp.ini`).
 - **3D Location Ping Beacons (`[F2] PING LOCATION`)**: Point your 6DoF VR controller (or HMD gaze) at any spot on the Earth and press **`F2`** (or click **`[F2] PING LOCATION`** on the 3D VR menu) to broadcast an exact 64-bit ECEF Keyhole-Space waypoint (`kPacketPing`) to everyone in the session. Pings render in 3D space as a pulsing gold beacon with latitude/longitude, distance, and X-Ray visibility through the planet.
 - **Teleport to Any Friend (`[TP]` / `[TELEPORT]`)**: Click **`[TP]`** / **`[TELEPORT]`** next to any connected player on the in-game 3D VR `MULTIPLAYER` menu to warp directly to their exact planetary coordinates, viewer scale, and local horizon orientation.
@@ -78,6 +78,7 @@ Real-time **6DoF VR Multiplayer**, **Global Voice Chat**, **X-Ray Planetary Visi
 - **VR Controller Menu Button** (or **`TAB`** / **`F4`** on keyboard): Open/close the floating 3D VR `MULTIPLAYER` menu in front of your headset.
 - **VR Controller Trigger** (or **Left Mouse Click**): Click buttons on the 3D VR menu with the laser pointer.
 - **Hold A/X, point, release**: Ping the spot on Earth your controller points at, no menu needed (button configurable via `[Controls] PingButton`).
+- **Hold A/X + pull the trigger**: Teleport to the latest ping.
 - **`F2`** (or **`[F2] PING LOCATION`** button): Ping the location on Earth aimed at by your VR controller or headset gaze.
 - **`F3`** (or **`[F3] TP PING`** / **`[TP]`** button): Teleport to the latest pinged location (or connected player).
 - **`F5`**: Toggle 3D VR Avatars

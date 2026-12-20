@@ -1727,7 +1727,7 @@ void StereoAvatarRenderer::RenderMultiplayerMenuForEye(
             AppendBillboardQuad(ui_verts, to_eye(0.0f, -0.180f, 0.002f), panel_right_, panel_up_,
                                 0.370f, 0.024f, kSolidU0, kSolidV0, kSolidU1, kSolidV1,
                                 0.08f, 0.12f, 0.19f, 0.94f);
-            AppendBillboardText(ui_verts, "HOLD A/X + POINT, RELEASE = PING  [F2] PING  [F3] TELEPORT  [F4] MENU",
+            AppendBillboardText(ui_verts, "HOLD A/X: RELEASE = PING, +TRIGGER = TP TO PING  [F2] PING [F3] TP [F4] MENU",
                                 to_eye(0.0f, -0.170f, 0.0035f),
                                 panel_right_, panel_up_, 0.0108f,
                                 0.78f, 0.92f, 1.0f, 0.96f);
@@ -2090,7 +2090,7 @@ void StereoAvatarRenderer::RenderEyePass(
                 anchor_eye.z + cam_up.z * card_offset
             };
 
-            std::string line1 = "PING: " + ping.sender_name + " [F3 TP]";
+            std::string line1 = "PING: " + ping.sender_name + " [A/X+TRIGGER OR F3: TP]";
             double real_earth_dist_m = (ping.pos_kh - eye_pos_kh).Length();
             char dist_buf[32], line2_buf[128];
             FormatDistance(real_earth_dist_m, dist_buf, sizeof(dist_buf));
